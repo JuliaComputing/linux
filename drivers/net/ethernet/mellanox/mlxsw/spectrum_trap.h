@@ -19,9 +19,22 @@ struct mlxsw_sp_trap {
 
 	u16 thin_policer_hw_id;
 
+	/* tail_drop devlink trap state. Buffer-drop mirroring requires per-port,
+	 * per-TC arming of MOMTE in addition to a global MPAGR binding, so the
+	 * action_set path keeps device-wide state here and replays it on new
+	 * ports via mlxsw_sp_trap_buffer_drop_port_init().
+	 */
+	bool tail_drop_armed;
+	int tail_drop_span_id;
+
 	u64 max_policers;
 	unsigned long policers_usage[]; /* Usage bitmap */
 };
+
+struct mlxsw_sp_port;
+
+int mlxsw_sp_trap_buffer_drop_port_init(struct mlxsw_sp_port *mlxsw_sp_port);
+void mlxsw_sp_trap_buffer_drop_port_fini(struct mlxsw_sp_port *mlxsw_sp_port);
 
 struct mlxsw_sp_trap_ops {
 	int (*groups_init)(struct mlxsw_sp *mlxsw_sp,

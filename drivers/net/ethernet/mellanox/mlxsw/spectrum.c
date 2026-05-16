@@ -1696,9 +1696,18 @@ static int mlxsw_sp_port_create(struct mlxsw_sp *mlxsw_sp, u16 local_port,
 		goto err_register_netdev;
 	}
 
+	err = mlxsw_sp_trap_buffer_drop_port_init(mlxsw_sp_port);
+	if (err) {
+		dev_err(mlxsw_sp->bus_info->dev, "Port %d: Failed to arm buffer drop trap\n",
+			mlxsw_sp_port->local_port);
+		goto err_trap_buffer_drop_init;
+	}
+
 	mlxsw_core_schedule_dw(&mlxsw_sp_port->periodic_hw_stats.update_dw, 0);
 	return 0;
 
+err_trap_buffer_drop_init:
+	unregister_netdev(dev);
 err_register_netdev:
 err_port_overheat_init_val_set:
 	mlxsw_sp_port_vlan_classification_set(mlxsw_sp_port, true, true);
@@ -1751,6 +1760,7 @@ static void mlxsw_sp_port_remove(struct mlxsw_sp *mlxsw_sp, u16 local_port)
 
 	cancel_delayed_work_sync(&mlxsw_sp_port->periodic_hw_stats.update_dw);
 	cancel_delayed_work_sync(&mlxsw_sp_port->ptp.shaper_dw);
+	mlxsw_sp_trap_buffer_drop_port_fini(mlxsw_sp_port);
 	unregister_netdev(mlxsw_sp_port->dev); /* This calls ndo_stop */
 	mlxsw_sp_port_ptp_clear(mlxsw_sp_port);
 	mlxsw_sp_port_vlan_classification_set(mlxsw_sp_port, true, true);

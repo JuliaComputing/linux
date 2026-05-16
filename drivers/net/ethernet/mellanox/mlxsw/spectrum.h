@@ -319,7 +319,8 @@ struct mlxsw_sp_port {
 	u16 local_port;
 	u8 lagged:1,
 	   split:1,
-	   security:1;
+	   security:1,
+	   tail_drop_armed:1;
 	u16 pvid;
 	u16 lag_id;
 	struct {

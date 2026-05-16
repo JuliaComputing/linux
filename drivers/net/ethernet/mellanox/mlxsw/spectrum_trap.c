@@ -2,14 +2,17 @@
 /* Copyright (c) 2019 Mellanox Technologies. All rights reserved */
 
 #include <linux/bitops.h>
+#include <linux/dcbnl.h>
 #include <linux/kernel.h>
 #include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <net/devlink.h>
 #include <uapi/linux/devlink.h>
 
 #include "core.h"
 #include "reg.h"
 #include "spectrum.h"
+#include "spectrum_span.h"
 #include "spectrum_trap.h"
 
 struct mlxsw_sp_trap_policer_item {
@@ -57,6 +60,8 @@ enum {
 	MLXSW_SP_MIRROR_REASON_INGRESS_WRED = 9,
 	/* Packet was mirrored from egress. */
 	MLXSW_SP_MIRROR_REASON_EGRESS = 14,
+	/* Packet was tail dropped. */
+	MLXSW_SP_MIRROR_REASON_INGRESS_SHARED_BUFFER = 24,
 };
 
 static int mlxsw_sp_rx_listener(struct mlxsw_sp *mlxsw_sp, struct sk_buff *skb,
@@ -391,6 +396,15 @@ out:
 
 #define MLXSW_SP_TRAP_BUFFER_DROP(_id)					      \
 	DEVLINK_TRAP_GENERIC(DROP, TRAP, _id,				      \
+			     DEVLINK_TRAP_GROUP_GENERIC_ID_BUFFER_DROPS,      \
+			     MLXSW_SP_TRAP_METADATA)
+
+/* Like MLXSW_SP_TRAP_BUFFER_DROP, but init action is DROP rather than TRAP.
+ * Used for buffer-drop traps that are not owned by a tc-qevent control surface
+ * and are instead armed/disarmed in hardware by devlink action_set.
+ */
+#define MLXSW_SP_TRAP_BUFFER_DROP_SETTABLE(_id)				      \
+	DEVLINK_TRAP_GENERIC(DROP, DROP, _id,				      \
 			     DEVLINK_TRAP_GROUP_GENERIC_ID_BUFFER_DROPS,      \
 			     MLXSW_SP_TRAP_METADATA)
 
@@ -1612,6 +1626,174 @@ void mlxsw_sp_trap_fini(struct mlxsw_core *mlxsw_core,
 	}
 }
 
+/* Arm shared-buffer tail-drop mirroring on a single port: take an analyzed-port
+ * reference (TAIL_DROP is an ingress-classed trigger) and enable MOMTE for
+ * every user traffic class. Idempotent — guarded by mlxsw_sp_port->tail_drop_armed
+ * so that an arm-iteration overlapping with a fresh port_init() does not
+ * double-arm and leak an analyzed-port reference.
+ */
+static int
+mlxsw_sp_trap_tail_drop_port_arm(struct mlxsw_sp_port *mlxsw_sp_port)
+{
+	int err, tc;
+
+	if (mlxsw_sp_port->tail_drop_armed)
+		return 0;
+
+	err = mlxsw_sp_span_analyzed_port_get(mlxsw_sp_port, true);
+	if (err)
+		return err;
+
+	for (tc = 0; tc < IEEE_8021QAZ_MAX_TCS; tc++) {
+		err = mlxsw_sp_span_trigger_enable(mlxsw_sp_port,
+						   MLXSW_SP_SPAN_TRIGGER_TAIL_DROP,
+						   tc);
+		if (err)
+			goto err_trigger_enable;
+	}
+	mlxsw_sp_port->tail_drop_armed = 1;
+	return 0;
+
+err_trigger_enable:
+	while (--tc >= 0)
+		mlxsw_sp_span_trigger_disable(mlxsw_sp_port,
+					      MLXSW_SP_SPAN_TRIGGER_TAIL_DROP,
+					      tc);
+	mlxsw_sp_span_analyzed_port_put(mlxsw_sp_port, true);
+	return err;
+}
+
+static void
+mlxsw_sp_trap_tail_drop_port_disarm(struct mlxsw_sp_port *mlxsw_sp_port)
+{
+	int tc;
+
+	if (!mlxsw_sp_port->tail_drop_armed)
+		return;
+
+	for (tc = IEEE_8021QAZ_MAX_TCS - 1; tc >= 0; tc--)
+		mlxsw_sp_span_trigger_disable(mlxsw_sp_port,
+					      MLXSW_SP_SPAN_TRIGGER_TAIL_DROP,
+					      tc);
+	mlxsw_sp_span_analyzed_port_put(mlxsw_sp_port, true);
+	mlxsw_sp_port->tail_drop_armed = 0;
+}
+
+static int mlxsw_sp_trap_tail_drop_arm(struct mlxsw_sp *mlxsw_sp)
+{
+	struct mlxsw_sp_span_agent_parms agent_parms = {
+		.session_id = MLXSW_SP_SPAN_SESSION_ID_BUFFER,
+	};
+	struct mlxsw_sp_span_trigger_parms trigger_parms = {};
+	struct mlxsw_sp_trap *trap = mlxsw_sp->trap;
+	unsigned int max_ports, i;
+	int span_id, err;
+
+	err = mlxsw_sp_trap_group_policer_hw_id_get(mlxsw_sp,
+						    DEVLINK_TRAP_GROUP_GENERIC_ID_BUFFER_DROPS,
+						    &agent_parms.policer_enable,
+						    &agent_parms.policer_id);
+	if (err)
+		return err;
+
+	rtnl_lock();
+
+	err = mlxsw_sp_span_agent_get(mlxsw_sp, &span_id, &agent_parms);
+	if (err)
+		goto err_agent_get;
+
+	trigger_parms.span_id = span_id;
+	trigger_parms.probability_rate = 1;
+	err = mlxsw_sp_span_agent_bind(mlxsw_sp, MLXSW_SP_SPAN_TRIGGER_TAIL_DROP,
+				       NULL, &trigger_parms);
+	if (err)
+		goto err_agent_bind;
+
+	max_ports = mlxsw_core_max_ports(mlxsw_sp->core);
+	for (i = 1; i < max_ports; i++) {
+		struct mlxsw_sp_port *port = mlxsw_sp->ports[i];
+
+		if (!port)
+			continue;
+		err = mlxsw_sp_trap_tail_drop_port_arm(port);
+		if (err)
+			goto err_port_arm;
+	}
+
+	trap->tail_drop_span_id = span_id;
+	trap->tail_drop_armed = true;
+	rtnl_unlock();
+	return 0;
+
+err_port_arm:
+	while (--i >= 1) {
+		struct mlxsw_sp_port *port = mlxsw_sp->ports[i];
+
+		if (port)
+			mlxsw_sp_trap_tail_drop_port_disarm(port);
+	}
+	mlxsw_sp_span_agent_unbind(mlxsw_sp, MLXSW_SP_SPAN_TRIGGER_TAIL_DROP,
+				   NULL, &trigger_parms);
+err_agent_bind:
+	mlxsw_sp_span_agent_put(mlxsw_sp, span_id);
+err_agent_get:
+	rtnl_unlock();
+	return err;
+}
+
+static void mlxsw_sp_trap_tail_drop_disarm(struct mlxsw_sp *mlxsw_sp)
+{
+	struct mlxsw_sp_trap *trap = mlxsw_sp->trap;
+	struct mlxsw_sp_span_trigger_parms trigger_parms = {
+		.span_id = trap->tail_drop_span_id,
+	};
+	unsigned int max_ports, i;
+
+	rtnl_lock();
+	max_ports = mlxsw_core_max_ports(mlxsw_sp->core);
+	for (i = 1; i < max_ports; i++) {
+		struct mlxsw_sp_port *port = mlxsw_sp->ports[i];
+
+		if (port)
+			mlxsw_sp_trap_tail_drop_port_disarm(port);
+	}
+	mlxsw_sp_span_agent_unbind(mlxsw_sp, MLXSW_SP_SPAN_TRIGGER_TAIL_DROP,
+				   NULL, &trigger_parms);
+	mlxsw_sp_span_agent_put(mlxsw_sp, trap->tail_drop_span_id);
+	trap->tail_drop_armed = false;
+	trap->tail_drop_span_id = 0;
+	rtnl_unlock();
+}
+
+/* Called from mlxsw_sp_port_create() after the port slot is populated. If
+ * tail_drop is currently armed device-wide, enable the per-port MOMTE bits so
+ * the new port participates.
+ */
+int mlxsw_sp_trap_buffer_drop_port_init(struct mlxsw_sp_port *mlxsw_sp_port)
+{
+	struct mlxsw_sp_trap *trap = mlxsw_sp_port->mlxsw_sp->trap;
+	int err;
+
+	rtnl_lock();
+	if (!trap->tail_drop_armed) {
+		rtnl_unlock();
+		return 0;
+	}
+	err = mlxsw_sp_trap_tail_drop_port_arm(mlxsw_sp_port);
+	rtnl_unlock();
+	return err;
+}
+
+void mlxsw_sp_trap_buffer_drop_port_fini(struct mlxsw_sp_port *mlxsw_sp_port)
+{
+	struct mlxsw_sp_trap *trap = mlxsw_sp_port->mlxsw_sp->trap;
+
+	rtnl_lock();
+	if (trap->tail_drop_armed)
+		mlxsw_sp_trap_tail_drop_port_disarm(mlxsw_sp_port);
+	rtnl_unlock();
+}
+
 int mlxsw_sp_trap_action_set(struct mlxsw_core *mlxsw_core,
 			     const struct devlink_trap *trap,
 			     enum devlink_trap_action action,
@@ -1628,6 +1810,29 @@ int mlxsw_sp_trap_action_set(struct mlxsw_core *mlxsw_core,
 	if (trap_item->is_source) {
 		NL_SET_ERR_MSG_MOD(extack, "Changing the action of source traps is not supported");
 		return -EOPNOTSUPP;
+	}
+
+	/* tail_drop does not have a per-listener HPKT row to flip. Arming
+	 * requires getting a SPAN agent toward CPU, binding it to the
+	 * SHARED_BUFFER global trigger, and enabling MOMTE for every {port,
+	 * TC}. Drive that directly here.
+	 */
+	if (trap->id == DEVLINK_TRAP_GENERIC_ID_TAIL_DROP) {
+		struct mlxsw_sp_trap *t = mlxsw_sp->trap;
+
+		switch (action) {
+		case DEVLINK_TRAP_ACTION_TRAP:
+			if (t->tail_drop_armed)
+				return 0;
+			return mlxsw_sp_trap_tail_drop_arm(mlxsw_sp);
+		case DEVLINK_TRAP_ACTION_DROP:
+			if (!t->tail_drop_armed)
+				return 0;
+			mlxsw_sp_trap_tail_drop_disarm(mlxsw_sp);
+			return 0;
+		default:
+			return -EINVAL;
+		}
 	}
 
 	for (i = 0; i < MLXSW_SP_TRAP_LISTENERS_MAX; i++) {
@@ -1949,6 +2154,12 @@ mlxsw_sp2_trap_items_arr[] = {
 			MLXSW_SP_RXL_BUFFER_DISCARD(INGRESS_WRED),
 		},
 		.is_source = true,
+	},
+	{
+		.trap = MLXSW_SP_TRAP_BUFFER_DROP_SETTABLE(TAIL_DROP),
+		.listeners_arr = {
+			MLXSW_SP_RXL_BUFFER_DISCARD(INGRESS_SHARED_BUFFER),
+		},
 	},
 	{
 		.trap = MLXSW_SP_TRAP_CONTROL(FLOW_ACTION_SAMPLE, ACL_SAMPLE,
